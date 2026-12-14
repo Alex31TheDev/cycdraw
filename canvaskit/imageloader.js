@@ -72,6 +72,9 @@ function parseKlipyUrl(url) {
     };
 }
 
+const tenorPageRegex = /^https?:\/\/(?:www\.)?tenor\.com\/(?:(?:[a-z]{2}(?:-[a-z\d]{2,3})?\/)?view\/|[a-z\d]+\.gif)/i,
+    tenorImageRegex = /<meta[^>]+property="og:image"[^>]+content="([^"]+\.gif)"/;
+
 const discordAttachRegex = /(?:(https?:)\/\/)?(?:cdn|media)\.discordapp\.(?:com|net)\/attachments\/\d+\/\d+\/[^\s]+/i;
 
 function isDiscordAttachmentUrl(url) {
@@ -147,6 +150,11 @@ function parseArgs() {
                     targetMsg.attachInfo = attachInfo;
                 } else if (config.useKlipyApi && (klipyInfo = parseKlipyUrl(fileUrl))) {
                     targetMsg.klipyGif = klipyInfo;
+
+                    targetMsg.fileUrl = "placeholder";
+                    targetMsg.attachInfo = { ext: ".gif" };
+                } else if (tenorPageRegex.test(fileUrl)) {
+                    targetMsg.tenorUrl = fileUrl;
 
                     targetMsg.fileUrl = "placeholder";
                     targetMsg.attachInfo = { ext: ".gif" };
@@ -246,6 +254,17 @@ function loadDiscordClient() {
 }
 
 // load image
+function fetchTenorGifUrl(url) {
+    const page = ModuleLoader.getModuleCodeFromUrl(url, FileDataTypes.text, { cache: false }),
+        match = page.match(tenorImageRegex);
+
+    if (match === null) {
+        exit(`:warning: No GIF found on the Tenor page.\n${config.usage}`);
+    }
+
+    return match[1];
+}
+
 function decodeImage(data) {
     let image, width, height, isGif;
 
@@ -324,6 +343,9 @@ function loadImage() {
 
         targetMsg.fileUrl = client.getGifUrl(targetMsg.klipyGif.slug);
         delete targetMsg.klipyGif;
+    } else if (typeof targetMsg.tenorUrl === "string") {
+        targetMsg.fileUrl = fetchTenorGifUrl(targetMsg.tenorUrl);
+        delete targetMsg.tenorUrl;
     }
 
     Benchmark.startTiming("load_image");
