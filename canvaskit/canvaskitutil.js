@@ -28,6 +28,27 @@ const CanvasKitUtil = Object.freeze({
         return CanvasKitUtil[`make${isGif ? "Gif" : "Image"}FromEncoded`](data);
     },
 
+    makeFramesFromEncoded: data => {
+        if (!LoaderUtils.bufferIsGif(data)) {
+            return { frames: [CanvasKitUtil.makeImageFromEncoded(data)], delays: [0] };
+        }
+
+        const gif = CanvasKitUtil.makeGifFromEncoded(data),
+            frameCount = gif.getFrameCount();
+
+        const frames = [],
+            delays = [];
+
+        for (let i = 0; i < frameCount; i++) {
+            frames.push(gif.makeImageAtCurrentFrame());
+            delays.push(gif.currentFrameDuration());
+            gif.decodeNextFrame();
+        }
+
+        gif.delete();
+        return { frames, delays };
+    },
+
     makeTypefaceFromData: fontData => {
         const typeface = CanvasKit.Typeface.MakeFreeTypeFaceFromData(fontData);
 
