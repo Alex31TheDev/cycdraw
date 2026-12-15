@@ -6,6 +6,9 @@ const maxWidth = 1000,
     maxHeight = 2048,
     maxHeightDelta = 20;
 
+const minDelay = 20,
+    defaultDelay = 100;
+
 let showTimes = false;
 
 // sources
@@ -55,13 +58,133 @@ const help = `Usage: \`%t ${tag.name} [--show-times] [url] <caption>\`
 Captions the given image (from the message you answered or the URL)`;
 
 // misc
-const customEmojiRegex = /<:(.+?):(\d+?)>/g,
+const customEmojiRegex = /<(a?):(.+?):(\d+?)>/g,
     customEmojiReplacement = "\ue000";
+
+const emojiExts = Object.freeze({
+    animated: "gif",
+    still: "png"
+});
 
 // classes
 const DiscordEndpoints = Object.freeze({
     customEmoji: id => HttpUtil.joinUrl("emojis", id)
 });
+
+class FrameTiming {
+    static normalize(delay) {
+        return delay < minDelay ? defaultDelay : delay;
+    }
+}
+
+class EmojiClip {
+    constructor({ frames, delays }) {
+        this.frames = frames;
+        this.ends = [];
+
+        let total = 0;
+
+        for (const delay of delays) {
+            total += FrameTiming.normalize(delay);
+            this.ends.push(total);
+        }
+
+        this.duration = total;
+    }
+
+    get width() {
+        return LoaderUtils.first(this.frames).width();
+    }
+
+    get height() {
+        return LoaderUtils.first(this.frames).height();
+    }
+
+    get isAnimated() {
+        return LoaderUtils.multiple(this.frames);
+    }
+
+    indexAt(time) {
+        const pos = time % this.duration;
+        return this.ends.findIndex(end => pos < end);
+    }
+
+    imageAt(time) {
+        return this.frames[this.indexAt(time)];
+    }
+
+    nextChange(time) {
+        return time - (time % this.duration) + this.ends[this.indexAt(time)];
+    }
+
+    delete() {
+        for (const frame of this.frames) {
+            frame.delete();
+        }
+    }
+}
+
+class SliceWriter {
+    constructor(image, headerHeight) {
+        this.gif = gifenc.GIFEncoder();
+        this.image = image;
+
+        this.headerSize = 4 * image.width * headerHeight;
+        this.shown = null;
+    }
+
+    get header() {
+        return this.image.pixels.subarray(0, this.headerSize);
+    }
+
+    writeFull(delay) {
+        const { pixels, width, height } = this.image,
+            palette = gifenc.quantize(pixels, 256);
+
+        this.gif.writeFrame(gifenc.applyPalette(pixels, palette), width, height, { palette, delay });
+        this.shown = this.header.slice();
+    }
+
+    writeDelta(delay) {
+        const { width, height } = this.image,
+            header = this.header,
+            palette = gifenc.quantize(header, 255),
+            headerIndex = gifenc.applyPalette(header, palette);
+
+        const transparentIndex = palette.length,
+            index = new Uint8Array(width * height).fill(transparentIndex);
+
+        for (let i = 0; i < headerIndex.length; i++) {
+            if (this._isChanged(header, i)) index[i] = headerIndex[i];
+        }
+
+        this.gif.writeFrame(index, width, height, {
+            palette: [...palette, [0, 0, 0]],
+            transparent: true,
+            transparentIndex,
+            dispose: 1,
+            delay
+        });
+
+        this.shown = header.slice();
+    }
+
+    finish() {
+        this.gif.finish();
+        return this.gif;
+    }
+
+    _isChanged(header, i) {
+        const pos = 4 * i;
+
+        return (
+            header[pos] !== this.shown[pos] ||
+            header[pos + 1] !== this.shown[pos + 1] ||
+            header[pos + 2] !== this.shown[pos + 2] ||
+            header[pos + 3] !== this.shown[pos + 3]
+        );
+    }
+}
 
 // globals
 
@@ -69,14 +192,14 @@ const DiscordEndpoints = Object.freeze({
 let text;
 
 // image
-let image, width, height, isGif;
+let image, width, height, isGif, isAnimated;
 let originalWidth,
     originalHeight,
     imageOversized = false;
 
 // fonts
 let fontRanges;
-let customEmojis, hasCustomEmojis;
+let customEmojis, animatedEmojis, hasCustomEmojis;
 
 // caption
 let drawImageOpts;
@@ -98,8 +221,12 @@ const main = (() => {
 
         originalWidth = width;
         originalHeight = height;
+    }
 
-        if (isGif) {
+    function loadAnimation() {
+        isAnimated = isGif || !LoaderUtils.empty(animatedEmojis);
+
+        if (isAnimated) {
             loadGifEncoder();
         }
     }
@@ -274,65 +401,71 @@ const main = (() => {
     }
 
     // custom emoji
+    function extractCustomEmojis() {
+        const emojis = [];
+
+        customEmojiRegex.lastIndex = 0;
+        let match;
+
+        while ((match = customEmojiRegex.exec(text)) !== null) {
+            const [flag, name, id] = match.slice(1),
+                idx = match.index;
+
+            emojis.push({ animated: !LoaderUtils.empty(flag), name, id, idx });
+
+            text = LoaderUtils.replaceStringRange(text, customEmojiReplacement, idx, match[0].length);
+            customEmojiRegex.lastIndex = idx + 1;
+        }
+
+        return emojis;
+    }
+
+    function fetchEmojiClip(client, emoji) {
+        const ext = emoji.animated ? emojiExts.animated : emojiExts.still,
+            data = client.getAsset(DiscordEndpoints.customEmoji(emoji.id), {
+                size: DiscordConstants.allowedSizes[3],
+                ext
+            });
+
+        return new EmojiClip(CanvasKitUtil.makeFramesFromEncoded(data));
+    }
+
+    function fetchCustomEmojis() {
+        loadDiscordClient();
+
+        const client = new DiscordHttpClient({ token: "" }),
+            clips = {};
+
+        Benchmark.startTiming("fetch_custom_emojis");
+
+        for (const emoji of customEmojis) {
+            clips[emoji.id] ??= fetchEmojiClip(client, emoji);
+            emoji.clip = clips[emoji.id];
+
+            emoji.srcRect = [0, 0, emoji.clip.width, emoji.clip.height];
+            emoji.square = Math.abs(emoji.clip.width - emoji.clip.height) <= 2;
+        }
+
+        Benchmark.stopTiming("fetch_custom_emojis");
+    }
+
     function loadCustomEmojis() {
         Benchmark.startTiming("load_custom_emojis");
 
-        [customEmojis, hasCustomEmojis] = (() => {
-            const customEmojis = [];
+        text = text.trim();
+        customEmojis = extractCustomEmojis();
+        hasCustomEmojis = !LoaderUtils.empty(customEmojis);
 
-            customEmojiRegex.lastIndex = 0;
-            let match;
-
-            while ((match = customEmojiRegex.exec(text)) !== null) {
-                const [name, id] = match.slice(1),
-                    idx = match.index;
-
-                customEmojis.push({ name, id, idx });
-
-                text = LoaderUtils.replaceStringRange(text, customEmojiReplacement, idx, match[0].length);
-                customEmojiRegex.lastIndex = idx + 1;
-            }
-
-            text = text.trim();
-
-            const hasCustomEmojis = customEmojis.length > 0;
-            if (!hasCustomEmojis) return [customEmojis, hasCustomEmojis];
-
-            loadDiscordClient();
-            const client = new DiscordHttpClient({ token: "" });
-
-            Benchmark.startTiming("fetch_custom_emojis");
-
-            const emojiImgs = {};
-
-            for (const emoji of customEmojis) {
-                if (!(emoji.id in emojiImgs)) {
-                    const imgData = client.getAsset(DiscordEndpoints.customEmoji(emoji.id), {
-                            size: DiscordConstants.allowedSizes[3]
-                        }),
-                        image = CanvasKitUtil.makeImageFromEncoded(imgData);
-
-                    emojiImgs[emoji.id] = {
-                        image,
-                        img_w: image.width(),
-                        img_h: image.height()
-                    };
-                }
-
-                Object.assign(emoji, emojiImgs[emoji.id]);
-
-                emoji.srcRect = [0, 0, emoji.img_w, emoji.img_h];
-                emoji.square = Math.abs(emoji.img_w - emoji.img_h) <= 2;
-            }
-
-            Benchmark.stopTiming("fetch_custom_emojis");
-
-            customEmojiRegex.lastIndex = 0;
-            text = text.replace(customEmojiRegex, customEmojiReplacement);
-            return [customEmojis, hasCustomEmojis];
-        })();
+        if (hasCustomEmojis) fetchCustomEmojis();
+        animatedEmojis = customEmojis.filter(emoji => emoji.clip.isAnimated);
 
         Benchmark.stopTiming("load_custom_emojis");
+    }
+
+    function deleteCustomEmojis() {
+        for (const clip of new Set(customEmojis.map(emoji => emoji.clip))) {
+            clip.delete();
+        }
     }
 
     function getCustomEmojiRects(paragraph, textX, textY) {
@@ -361,7 +494,7 @@ const main = (() => {
             emoji.rectWidth = rect_w;
 
             if (!emoji.square) {
-                const ratio = emoji.img_h / emoji.img_w,
+                const ratio = emoji.clip.height / emoji.clip.width,
                     newHeight = ratio * rect_w;
 
                 const mid_y = (rect[1] + rect[3]) / 2;
@@ -486,7 +619,7 @@ const main = (() => {
         return [fontMgr, paragraph, headerHeight, totalHeight, textX, textY];
     }
 
-    function drawCaption(canvas, paragraph, textX, textY) {
+    function drawCaption(canvas, paragraph, textX, textY, time = 0) {
         canvas.clear(CanvasKit.WHITE);
 
         canvas.drawParagraph(paragraph, textX, textY);
@@ -498,7 +631,7 @@ const main = (() => {
         for (const emoji of customEmojis) {
             canvas.drawRect(emoji.fullRect, whitePaint);
             canvas.drawImageRectOptions(
-                emoji.image,
+                emoji.clip.imageAt(time),
 
                 emoji.srcRect,
                 emoji.square ? emoji.destRect : emoji.centerRect,
@@ -524,28 +657,92 @@ const main = (() => {
     }
 
     function readCurrentFrame() {
-        let frame = image.makeImageAtCurrentFrame();
+        const framePixels = CanvasKitUtil.readImagePixels(image.makeImageAtCurrentFrame(), true),
+            frame = Image.fromPixels(framePixels, originalWidth, originalHeight);
 
-        const framePixels = CanvasKitUtil.readImagePixels(frame, true);
-        frame = Image.fromPixels(framePixels, originalWidth, originalHeight);
-
+        if (imageOversized) frame.scale(width, height);
         return [frame, image.currentFrameDuration()];
     }
 
-    function drawImageGif(gif, outImage, headerHeight, totalHeight, options = {}) {
-        const frameInd = options.frame ?? 0,
-            [frame, delay] = readCurrentFrame();
+    function readStillFrame() {
+        const surface = CanvasKit.MakeSurface(width, height),
+            canvas = surface.getCanvas();
 
-        if (imageOversized) frame.scale(width, height);
-        outImage.blit(0, headerHeight, frame);
+        canvas.clear(CanvasKit.WHITE);
+        drawImageCanvas(canvas, 0, height);
 
-        const palette = gifenc.quantize(outImage.pixels, 256),
-            index = gifenc.applyPalette(outImage.pixels, palette);
+        const pixels = CanvasKitUtil.readSurfacePixels(surface, true, CanvasKit.AlphaType.Opaque);
+        return Image.fromPixels(pixels, width, height);
+    }
 
-        gif.writeFrame(index, width, totalHeight, {
-            palette,
-            delay
-        });
+    function getLoopDuration() {
+        return Math.max(...animatedEmojis.map(emoji => emoji.clip.duration));
+    }
+
+    function* readSourceFrames() {
+        const frameCount = isGif ? image.getFrameCount() : 1,
+            isLooped = frameCount === 1 && !LoaderUtils.empty(animatedEmojis);
+
+        for (let i = 0; i < frameCount; i++) {
+            const [frame, delay] = isGif ? readCurrentFrame() : [readStillFrame(), 0];
+
+            yield [frame, isLooped ? getLoopDuration() : FrameTiming.normalize(delay)];
+            if (isGif) image.decodeNextFrame();
+        }
+    }
+
+    function getSliceEnd(time, frameEnd) {
+        const nextChange = Math.min(...animatedEmojis.map(emoji => emoji.clip.nextChange(time))),
+            end = Math.min(frameEnd, Math.max(nextChange, time + minDelay));
+
+        return frameEnd - end < minDelay ? frameEnd : end;
+    }
+
+    function getHeaderKey(time) {
+        return animatedEmojis.map(emoji => emoji.clip.indexAt(time)).join();
+    }
+
+    function paintHeader(outImage, headerHeight, paragraph, textX, textY, time) {
+        const surface = CanvasKit.MakeSurface(width, headerHeight),
+            canvas = surface.getCanvas();
+
+        drawCaption(canvas, paragraph, textX, textY, time);
+
+        const pixels = CanvasKitUtil.readSurfacePixels(surface, true, CanvasKit.AlphaType.Opaque);
+        outImage.blit(0, 0, Image.fromPixels(pixels, width, headerHeight));
+    }
+
+    function encodeAnimation(paragraph, headerHeight, totalHeight, textX, textY) {
+        const outImage = new Image(width, totalHeight),
+            writer = new SliceWriter(outImage, headerHeight);
+
+        let time = 0,
+            headerKey = null;
+
+        for (const [frame, delay] of readSourceFrames()) {
+            outImage.blit(0, headerHeight, frame);
+
+            const frameEnd = time + delay;
+            let isFirst = true;
+
+            while (time < frameEnd) {
+                const sliceEnd = getSliceEnd(time, frameEnd),
+                    key = getHeaderKey(time);
+
+                if (key !== headerKey) {
+                    paintHeader(outImage, headerHeight, paragraph, textX, textY, time);
+                    headerKey = key;
+                }
+
+                if (isFirst) writer.writeFull(sliceEnd - time);
+                else writer.writeDelta(sliceEnd - time);
+
+                isFirst = false;
+                time = sliceEnd;
+            }
+        }
+
+        return writer.finish();
     }
 
     function captionMain() {
@@ -555,29 +752,8 @@ const main = (() => {
 
         Benchmark.startTiming("draw_image");
 
-        if (isGif) {
-            let surface = CanvasKit.MakeSurface(width, headerHeight),
-                canvas = surface.getCanvas();
-
-            drawCaption(canvas, paragraph, textX, textY);
-
-            let headerPixels = CanvasKitUtil.readSurfacePixels(surface, true, CanvasKit.AlphaType.Opaque);
-            const header = Image.fromPixels(headerPixels, width, headerHeight);
-            surface = canvas = headerPixels = undefined;
-
-            const outImage = new Image(width, totalHeight);
-            outImage.blit(0, 0, header);
-
-            const gif = gifenc.GIFEncoder(),
-                frameCount = image.getFrameCount();
-
-            for (let frame = 0; frame < frameCount; frame++) {
-                drawImageGif(gif, outImage, headerHeight, totalHeight, { frame });
-                image.decodeNextFrame();
-            }
-
-            gif.finish();
-            output = gif;
+        if (isAnimated) {
+            output = encodeAnimation(paragraph, headerHeight, totalHeight, textX, textY);
         } else {
             const surface = CanvasKit.MakeSurface(width, totalHeight),
                 canvas = surface.getCanvas();
@@ -595,10 +771,7 @@ const main = (() => {
 
         paragraph.delete();
         fontMgr.delete();
-
-        for (const emoji of customEmojis) {
-            emoji.image.delete();
-        }
+        deleteCustomEmojis();
 
         Benchmark.stopTiming("caption_total");
     }
@@ -608,11 +781,11 @@ const main = (() => {
             throw new CustomError("No output");
         }
 
-        const filename = `caption.${isGif ? "gif" : "png"}`;
+        const filename = `caption.${isAnimated ? "gif" : "png"}`;
 
         let imgBytes;
 
-        if (isGif) {
+        if (isAnimated) {
             const gif = output;
 
             Benchmark.startTiming("encode_image");
@@ -657,6 +830,7 @@ const main = (() => {
 
         loadRanges();
         loadCustomEmojis();
+        loadAnimation();
 
         captionMain();
         sendOutput();
