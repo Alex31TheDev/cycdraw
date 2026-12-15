@@ -245,39 +245,9 @@ class KlipyHttpClient {
             options = { size: options };
         }
 
-        const idMatch = String(slug).match(/-(\d+)$/),
-            isNumeric = /^\d+$/.test(String(slug));
+        const opts = { limit: 1, ...options, slugs: [slug] };
 
-        const opts = {
-            limit: 1,
-            ...options
-        };
-
-        if (isNumeric) {
-            opts.ids = [slug];
-        } else if (idMatch) {
-            opts.ids = [idMatch[1]];
-        } else {
-            opts.slugs = [slug];
-        }
-
-        let items;
-
-        try {
-            items = this.getGifs(opts);
-        } catch (err) {
-            if (idMatch) {
-                const baseSlug = String(slug).slice(0, idMatch.index);
-                opts.slugs = [baseSlug];
-                delete opts.ids;
-
-                items = this.getGifs(opts);
-            } else {
-                throw err;
-            }
-        }
-
-        const result = LoaderUtils.first(items),
+        const result = LoaderUtils.first(this.getGifs(opts)),
             size = opts.size ?? "hd",
             format = opts.format ?? "gif";
 
